@@ -5,6 +5,18 @@ All notable changes to **LQD (Liquid Expense Manager)** are documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0.9] - 2026-09-17
+
+### Added
+- **On-Device Gmail API via OAuth 2.0**: Direct TLS synchronization with Gmail REST API to query transaction alerts, debit notices, and payment receipts from Indian banks and services (HDFC, ICICI, SBI, Axis, Kotak, Amex, Swiggy, Amazon, etc.).
+- **Zero Cloud Leakage**: All email fetching, parsing, and token storage happens 100% on-device. No emails, credentials, or financial data ever leave your phone.
+- **Cross-Channel Deduplication Engine**: Reconciles email alerts with incoming SMS and push notifications using exact UTR/reference matching and a 20-minute fuzzy window with cross-channel metadata enrichment, completely preventing double counting.
+- **Gmail Transaction Sync UI in Settings**: Sleek Apple-inspired sync card showing real-time Google account connection status, sync window duration selectors (30d, 90d, 180d, 1yr), and animated sync progress.
+- **Instant Offline Test Simulation**: Built-in "Test Sample" ingestion mode allowing immediate offline verification of multi-bank email parsing without waiting for cloud setup.
+- **Google Cloud Setup Guide**: In-app modal with 1-tap copy buttons for package name (`com.expensemanager.app`) and SHA-1 certificate fingerprint (`00:65:35:E3:45:7E:87:F1:B6:C4:F9:86:D8:76:CE:FD:85:94:F1:4F`) for rapid developer configuration.
+
+---
+
 ## [1.3.0.8] - 2026-09-01
 
 ### Fixed

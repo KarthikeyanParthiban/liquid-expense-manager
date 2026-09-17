@@ -23,8 +23,13 @@ import java.io.FileWriter
 
 class SettingsViewModel(
     private val transactionRepository: TransactionRepository,
-    private val smsRepository: SmsRepository
+    private val smsRepository: SmsRepository,
+    val gmailAuthManager: com.expensemanager.app.email.GmailAuthManager = ExpenseApplication.instance.gmailAuthManager,
+    val emailSyncManager: com.expensemanager.app.email.EmailSyncManager = ExpenseApplication.instance.emailSyncManager
 ) : ViewModel() {
+
+    val gmailAuthState = gmailAuthManager.authState
+    val emailSyncState = emailSyncManager.syncState
 
     val rules: StateFlow<List<MerchantRule>> = transactionRepository.getAllRules()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -183,6 +188,47 @@ class SettingsViewModel(
             if (context != null) {
                 com.expensemanager.app.widget.WidgetUpdateHelper.updateAllWidgets(context)
             }
+        }
+    }
+
+    fun handleGoogleSignInSuccess(account: com.google.android.gms.auth.api.signin.GoogleSignInAccount) {
+        gmailAuthManager.handleSignInSuccess(account)
+        _statusMessage.value = "Connected to Gmail as ${account.email}"
+    }
+
+    fun setGmailSyncWindow(days: Int) {
+        gmailAuthManager.setSyncWindowDays(days)
+    }
+
+    fun syncGmail(context: Context) {
+        viewModelScope.launch {
+            _statusMessage.value = "Starting Gmail transaction sync..."
+            val result = emailSyncManager.syncEmails(context)
+            if (result.isSuccess) {
+                val count = result.getOrDefault(0)
+                _statusMessage.value = "Gmail sync complete: $count new transaction(s) imported."
+            } else {
+                val err = result.exceptionOrNull()?.localizedMessage ?: "Unknown sync error"
+                _statusMessage.value = "Gmail sync failed: $err"
+            }
+        }
+    }
+
+    fun simulateSampleEmail() {
+        viewModelScope.launch {
+            try {
+                _statusMessage.value = "Parsing sample bank emails..."
+                val count = emailSyncManager.simulateSampleEmailSync()
+                _statusMessage.value = "Sample Email Sync: $count transaction(s) parsed & saved!"
+            } catch (e: Exception) {
+                _statusMessage.value = "Simulation failed: ${e.localizedMessage}"
+            }
+        }
+    }
+
+    fun disconnectGmail(context: Context) {
+        gmailAuthManager.signOut(context) {
+            _statusMessage.value = "Disconnected from Gmail."
         }
     }
 

@@ -25,6 +25,19 @@ import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Science
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.common.api.ApiException
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Warning
@@ -91,8 +104,35 @@ fun SettingsScreen(
     val isNotifEnabled by viewModel.isNotificationListenerEnabled.collectAsState()
     val statusMessage by viewModel.statusMessage.collectAsState()
 
+    val gmailAuthState by viewModel.gmailAuthState.collectAsState()
+    val emailSyncState by viewModel.emailSyncState.collectAsState()
+    var showGcpHelpDialog by remember { mutableStateOf(false) }
+    val clipboardManager = LocalClipboardManager.current
+    val coroutineScope = rememberCoroutineScope()
+
     var showClearDialog by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val googleSignInLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
+        try {
+            val account = task.getResult(ApiException::class.java)
+            if (account != null) {
+                viewModel.handleGoogleSignInSuccess(account)
+            }
+        } catch (e: ApiException) {
+            val msg = when (e.statusCode) {
+                10 -> "Developer Error (10): Ensure SHA-1 & Package Name are registered in Google Cloud Console."
+                12500 -> "Sign-in cancelled or interrupted."
+                else -> "Google Sign-In failed (${e.statusCode}): ${e.localizedMessage}"
+            }
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar(msg)
+            }
+        }
+    }
 
     androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -431,6 +471,228 @@ fun SettingsScreen(
                 }
             }
 
+            // Gmail Transaction Sync Card
+            item {
+                val isConnected = gmailAuthState.isConnected
+                val isEmailSyncing = emailSyncState.isSyncing
+                val userEmail = gmailAuthState.userEmail
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .appleCard(shape = RoundedCornerShape(20.dp), elevation = 1.dp)
+                        .padding(18.dp)
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        // Header row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (isConnected) AppleGreenLight else AppleBlueLight),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Email,
+                                        contentDescription = null,
+                                        tint = if (isConnected) AppleGreen else AppleBlue,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column {
+                                    Text(
+                                        text = "Gmail Transaction Sync",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TextPrimary
+                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(if (isConnected) AppleGreen else Color(0xFFFF9F0A))
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (isConnected) "Connected: ${userEmail ?: "Gmail"}" else "Not Connected (OAuth 2.0)",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (isConnected) AppleGreen else Color(0xFFFF9F0A)
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (isConnected) {
+                                OutlinedButton(
+                                    onClick = { viewModel.disconnectGmail(context) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text("Disconnect", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            } else {
+                                Button(
+                                    onClick = {
+                                        val client = viewModel.gmailAuthManager.getGoogleSignInClient(context)
+                                        googleSignInLauncher.launch(client.signInIntent)
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = AppleBlue)
+                                ) {
+                                    Text("Connect", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Text(
+                            text = "Directly queries bank & card transaction alerts from Gmail via on-device OAuth 2.0. Zero cloud leakage—emails never leave your phone.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        // Sync Window Selection
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Sync Window",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary
+                            )
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                val currentWindow = gmailAuthState.syncWindowDays
+                                listOf(30 to "30d", 90 to "90d", 180 to "180d", 365 to "1yr").forEach { (days, label) ->
+                                    val isSelected = currentWindow == days
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (isSelected) AppleBlue else LightElevatedSurface)
+                                            .clickable { viewModel.setGmailSyncWindow(days) }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (isSelected) Color.White else TextPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        // Action buttons row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    if (isConnected) {
+                                        viewModel.syncGmail(context)
+                                    } else {
+                                        val client = viewModel.gmailAuthManager.getGoogleSignInClient(context)
+                                        googleSignInLauncher.launch(client.signInIntent)
+                                    }
+                                },
+                                enabled = !isEmailSyncing,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = AppleBlue),
+                                modifier = Modifier.weight(1.3f)
+                            ) {
+                                if (isEmailSyncing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Color.White
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "${emailSyncState.current}/${emailSyncState.total}",
+                                        color = Color.White,
+                                        fontSize = 12.sp
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Default.Sync,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = Color.White
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Sync Emails", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = { viewModel.simulateSampleEmail() },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    Icons.Default.Science,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = AppleBlue
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Test Sample", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        // Developer setup guide link
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showGcpHelpDialog = true }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                Icons.Default.Info,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                                tint = TextSecondary
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Google Cloud Setup & Fingerprint Guide",
+                                fontSize = 11.sp,
+                                color = TextSecondary,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+
             // Export Data Card
             item {
                 Box(
@@ -592,6 +854,92 @@ fun SettingsScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 80.dp)
+        )
+    }
+
+    if (showGcpHelpDialog) {
+        AlertDialog(
+            onDismissRequest = { showGcpHelpDialog = false },
+            title = {
+                Text("Google Cloud Console Setup", fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Column {
+                    Text(
+                        "To enable real Gmail API sync on your device, create an Android OAuth 2.0 Client ID in your Google Cloud Console project with these details:",
+                        fontSize = 13.sp,
+                        color = TextPrimary
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Text("Package Name:", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TextSecondary)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(LightElevatedSurface)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("com.expensemanager.app", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                        IconButton(
+                            onClick = {
+                                clipboardManager.setText(AnnotatedString("com.expensemanager.app"))
+                                coroutineScope.launch { snackbarHostState.showSnackbar("Package name copied!") }
+                            },
+                            modifier = Modifier.size(24.dp)
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(16.dp))
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Text("SHA-1 Fingerprint:", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TextSecondary)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(LightElevatedSurface)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "00:65:35:E3:45:7E:87:F1:B6:C4:F9:86:D8:76:CE:FD:85:94:F1:4F",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TextPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = {
+                                clipboardManager.setText(AnnotatedString("00:65:35:E3:45:7E:87:F1:B6:C4:F9:86:D8:76:CE:FD:85:94:F1:4F"))
+                                coroutineScope.launch { snackbarHostState.showSnackbar("SHA-1 fingerprint copied!") }
+                            },
+                            modifier = Modifier.size(24.dp)
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(16.dp))
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        "Also ensure 'Gmail API' is enabled under Enabled APIs & Services in Google Cloud. You can also tap 'Test Sample' anytime offline!",
+                        fontSize = 12.sp,
+                        color = TextSecondary
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { showGcpHelpDialog = false },
+                    colors = ButtonDefaults.buttonColors(containerColor = AppleBlue)
+                ) {
+                    Text("Done", fontWeight = FontWeight.Bold)
+                }
+            }
         )
     }
 

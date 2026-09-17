@@ -29,6 +29,20 @@ class ExpenseApplication : Application() {
     val smsRepository by lazy {
         SmsRepository(this, transactionRepository)
     }
+    val gmailAuthManager by lazy {
+        com.expensemanager.app.email.GmailAuthManager(this)
+    }
+    val gmailApiClient by lazy {
+        com.expensemanager.app.email.GmailApiClient()
+    }
+    val emailSyncManager by lazy {
+        com.expensemanager.app.email.EmailSyncManager(
+            context = this,
+            authManager = gmailAuthManager,
+            apiClient = gmailApiClient,
+            transactionRepository = transactionRepository
+        )
+    }
 
     override fun onCreate() {
         super.onCreate()

@@ -14,8 +14,8 @@ android {
         applicationId = "com.expensemanager.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = "1.3.0.8"
+        versionCode = 14
+        versionName = "1.3.0.9"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -104,6 +104,9 @@ dependencies {
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    // Google Play Services Auth for Gmail OAuth 2.0
+    implementation("com.google.android.gms:play-services-auth:21.3.0")
 
     // Unit Testing
     testImplementation("junit:junit:4.13.2")

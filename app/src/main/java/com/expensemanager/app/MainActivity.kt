@@ -70,7 +70,12 @@ class MainActivity : ComponentActivity() {
     private val settingsViewModel: SettingsViewModel by viewModels {
         viewModelFactory {
             val app = application as ExpenseApplication
-            SettingsViewModel(app.transactionRepository, app.smsRepository)
+            SettingsViewModel(
+                transactionRepository = app.transactionRepository,
+                smsRepository = app.smsRepository,
+                gmailAuthManager = app.gmailAuthManager,
+                emailSyncManager = app.emailSyncManager
+            )
         }
     }
 
