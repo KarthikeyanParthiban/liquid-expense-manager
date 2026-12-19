@@ -16,8 +16,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import com.expensemanager.app.ui.navigation.AppNavigation
 import com.expensemanager.app.ui.screens.accounts.AccountsViewModel
 import com.expensemanager.app.ui.screens.analytics.AnalyticsViewModel
@@ -25,7 +23,9 @@ import com.expensemanager.app.ui.screens.dashboard.DashboardViewModel
 import com.expensemanager.app.ui.screens.settings.SettingsViewModel
 import com.expensemanager.app.ui.screens.transactions.TransactionsViewModel
 import com.expensemanager.app.ui.theme.ExpenseManagerTheme
+import dagger.hilt.android.AndroidEntryPoint
 
+@AndroidEntryPoint
 class MainActivity : ComponentActivity() {
 
     private val requestPermissionLauncher = registerForActivityResult(
@@ -39,45 +39,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val dashboardViewModel: DashboardViewModel by viewModels {
-        viewModelFactory {
-            val app = application as ExpenseApplication
-            DashboardViewModel(app.transactionRepository, app.accountRepository, app.smsRepository)
-        }
-    }
-
-    private val transactionsViewModel: TransactionsViewModel by viewModels {
-        viewModelFactory {
-            val app = application as ExpenseApplication
-            TransactionsViewModel(app.transactionRepository)
-        }
-    }
-
-    private val analyticsViewModel: AnalyticsViewModel by viewModels {
-        viewModelFactory {
-            val app = application as ExpenseApplication
-            AnalyticsViewModel(app.transactionRepository)
-        }
-    }
-
-    private val accountsViewModel: AccountsViewModel by viewModels {
-        viewModelFactory {
-            val app = application as ExpenseApplication
-            AccountsViewModel(app.accountRepository, app.transactionRepository)
-        }
-    }
-
-    private val settingsViewModel: SettingsViewModel by viewModels {
-        viewModelFactory {
-            val app = application as ExpenseApplication
-            SettingsViewModel(
-                transactionRepository = app.transactionRepository,
-                smsRepository = app.smsRepository,
-                gmailAuthManager = app.gmailAuthManager,
-                emailSyncManager = app.emailSyncManager
-            )
-        }
-    }
+    private val dashboardViewModel: DashboardViewModel by viewModels()
+    private val transactionsViewModel: TransactionsViewModel by viewModels()
+    private val analyticsViewModel: AnalyticsViewModel by viewModels()
+    private val accountsViewModel: AccountsViewModel by viewModels()
+    private val settingsViewModel: SettingsViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -178,15 +144,6 @@ class MainActivity : ComponentActivity() {
             requestPermissionLauncher.launch(permissionsToRequest.toTypedArray())
         } else if (hasReadSms || hasReceiveSms) {
             dashboardViewModel.syncSms()
-        }
-    }
-
-    private inline fun <reified T : ViewModel> viewModelFactory(crossinline creator: () -> T): ViewModelProvider.Factory {
-        return object : ViewModelProvider.Factory {
-            @Suppress("UNCHECKED_CAST")
-            override fun <VM : ViewModel> create(modelClass: Class<VM>): VM {
-                return creator() as VM
-            }
         }
     }
 }

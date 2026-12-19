@@ -28,6 +28,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.filled.AccountBalance
 import com.expensemanager.app.core.model.Category
 import com.expensemanager.app.ui.theme.TextPrimary
 
@@ -50,6 +51,7 @@ fun CategoryIcon(
         Category.SALARY_INCOME -> Icons.Default.AccountBalanceWallet
         Category.TRANSFERS -> Icons.Default.SwapHoriz
         Category.FEES_CHARGES -> Icons.Default.MoneyOff
+        Category.LOANS_EMI -> Icons.Default.AccountBalance
         Category.EDUCATION -> Icons.Default.School
         Category.PERSONAL -> Icons.Default.Spa
         Category.OTHERS -> Icons.Default.Category

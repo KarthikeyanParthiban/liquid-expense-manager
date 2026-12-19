@@ -1,18 +1,38 @@
 package com.expensemanager.app.ui.screens.transactions
 
+import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.expensemanager.app.core.model.Category
 import com.expensemanager.app.core.model.Transaction
 import com.expensemanager.app.core.model.TransactionType
 import com.expensemanager.app.data.repository.TransactionRepository
+import androidx.paging.PagingData
+import androidx.paging.cachedIn
+import androidx.paging.insertSeparators
+import androidx.paging.map
+import com.expensemanager.app.core.util.DateTimeUtils
+import com.expensemanager.app.data.local.dao.TransactionDao
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+
+sealed interface TransactionListItem {
+    data class Header(val date: String) : TransactionListItem
+    data class Row(val transaction: Transaction) : TransactionListItem
+}
 
 enum class TransactionSortOption(val displayName: String) {
     NEWEST_FIRST("Newest"),
@@ -21,7 +41,9 @@ enum class TransactionSortOption(val displayName: String) {
     AMOUNT_LOW_TO_HIGH("Lowest Amount")
 }
 
-class TransactionsViewModel(
+@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
+@HiltViewModel
+class TransactionsViewModel @Inject constructor(
     private val transactionRepository: TransactionRepository
 ) : ViewModel() {
 
@@ -40,37 +62,34 @@ class TransactionsViewModel(
     private val _selectedTransactionForEdit = MutableStateFlow<Transaction?>(null)
     val selectedTransactionForEdit: StateFlow<Transaction?> = _selectedTransactionForEdit.asStateFlow()
 
-    val filteredTransactions: StateFlow<List<Transaction>> = combine(
-        transactionRepository.getAllTransactions(),
-        _searchQuery,
+    private val listFilter = combine(
+        _searchQuery.debounce { if (it.isEmpty()) 0L else 250L }.distinctUntilChanged(),
         _selectedCategory,
         _selectedType,
         _selectedSortOption
-    ) { transactions, query, category, type, sort ->
-        val filtered = transactions.filter { txn ->
-            val matchesQuery = if (query.isBlank()) true else {
-                val q = query.lowercase().trim()
-                (txn.merchantName?.lowercase()?.contains(q) == true) ||
-                        (txn.bankName.lowercase().contains(q)) ||
-                        (txn.referenceId?.lowercase()?.contains(q) == true) ||
-                        (txn.note?.lowercase()?.contains(q) == true) ||
-                        (txn.category.displayName.lowercase().contains(q)) ||
-                        (txn.amount.toString().contains(q))
+    ) { query, category, type, sort ->
+        TransactionRepository.ListFilter(query, category, type, sort.ordinal)
+    }.distinctUntilChanged()
+
+    /** Paged list; when sorted by time, date headers are inserted between days. */
+    val pagedItems: Flow<PagingData<TransactionListItem>> = listFilter
+        .flatMapLatest { filter ->
+            val timeSorted = filter.sortIndex == TransactionSortOption.NEWEST_FIRST.ordinal ||
+                filter.sortIndex == TransactionSortOption.OLDEST_FIRST.ordinal
+            transactionRepository.getPagedTransactions(filter).map { paging ->
+                val rows = paging.map<Transaction, TransactionListItem> { TransactionListItem.Row(it) }
+                if (!timeSorted) rows else rows.insertSeparators { before, after ->
+                    val afterDate = (after as? TransactionListItem.Row)?.let { DateTimeUtils.formatDate(it.transaction.timestamp) }
+                    val beforeDate = (before as? TransactionListItem.Row)?.let { DateTimeUtils.formatDate(it.transaction.timestamp) }
+                    if (afterDate != null && afterDate != beforeDate) TransactionListItem.Header(afterDate) else null
+                }
             }
-
-            val matchesCategory = category == null || txn.category == category
-            val matchesType = type == null || txn.type == type
-
-            matchesQuery && matchesCategory && matchesType
         }
+        .cachedIn(viewModelScope)
 
-        when (sort) {
-            TransactionSortOption.NEWEST_FIRST -> filtered.sortedByDescending { it.timestamp }
-            TransactionSortOption.OLDEST_FIRST -> filtered.sortedBy { it.timestamp }
-            TransactionSortOption.AMOUNT_HIGH_TO_LOW -> filtered.sortedByDescending { it.amount }
-            TransactionSortOption.AMOUNT_LOW_TO_HIGH -> filtered.sortedBy { it.amount }
-        }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val filterStats: StateFlow<TransactionDao.FilterStats> = listFilter
+        .flatMapLatest { transactionRepository.getFilteredStats(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TransactionDao.FilterStats(0, 0.0))
 
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
@@ -125,6 +144,16 @@ class TransactionsViewModel(
             }
 
             closeTransactionDetail()
+        }
+    }
+
+    fun observeSplits(transactionId: String): Flow<List<com.expensemanager.app.core.model.TransactionSplit>> =
+        transactionRepository.observeSplits(transactionId)
+
+    /** Saves (or with an empty list, removes) the category split of a transaction. */
+    fun saveSplits(transaction: Transaction, portions: List<Pair<Category, Double>>) {
+        viewModelScope.launch {
+            transactionRepository.saveSplits(transaction, portions)
         }
     }
 

@@ -3,7 +3,9 @@ package com.expensemanager.app.parser
 import com.expensemanager.app.core.model.Category
 import com.expensemanager.app.core.model.MerchantRule
 import com.expensemanager.app.core.model.TransactionType
-import com.expensemanager.app.parser.pipeline.AmountPrior
+import com.expensemanager.app.parser.category.CategoryRule
+import com.expensemanager.app.parser.category.CategoryRules
+import com.expensemanager.app.parser.category.ClassificationContext
 
 object CategoryClassifier {
 
@@ -13,17 +15,21 @@ object CategoryClassifier {
     )
 
     // Word-boundary regex for the \bcred\b check used in tier 2
-    private val CRED_WORD_REGEX = Regex("""\bcred\b""", RegexOption.IGNORE_CASE)
+    internal val CRED_WORD_REGEX = Regex("""\bcred\b""", RegexOption.IGNORE_CASE)
 
     // BNPL service names — matched by word boundary in tier 2 so their repayment SMS
     // (which contain the BNPL brand name and no other merchant context) go to TRANSFERS
-    private val BNPL_REGEX = Regex(
+    internal val BNPL_REGEX = Regex(
         """\b(?:lazypay|zestmoney|simpl|axio|ola\s*money\s*postpaid|paytm\s*postpaid|flipkart\s*pay\s*later|amazon\s*pay\s*later)\b""",
         RegexOption.IGNORE_CASE
     )
 
-    private val KEYWORD_CATEGORY_MAP = mapOf(
+    internal val KEYWORD_CATEGORY_MAP = mapOf(
         Category.FOOD to listOf(
+            // Local eateries and snack shops common in UPI payee names
+            "foods", "chai", "idli", "tiffin", "tiffins", "bakery", "bakers", "bake", "sweets", "sweet",
+            "biryani", "mithaai", "mithai", "juice", "ilaneer", "tea stall", "tea shop", "coffee",
+            "mess", "dosa", "parotta",
             // Food Delivery & QSR Brands
             "swiggy", "zomato", "dominos", "domino", "mcdonalds", "mcdonald", "mcd", "kfc",
             "starbucks", "burger king", "pizza hut", "subway", "taco bell", "wendy",
@@ -121,6 +127,7 @@ object CategoryClassifier {
             "hardwares", "olx"
         ),
         Category.TRANSPORT to listOf(
+            "state transport", "transport corporation", "transport co", "service station", "petroleum", "fuels",
             // Rides & Cabs
             "uber", "ola", "rapido", "blusmart", "namma yatri", "indrive", "shoffr",
             "mega cabs", "meru", "yatri", "auto", "rickshaw", "taxi", "cab",
@@ -226,6 +233,7 @@ object CategoryClassifier {
             //       Named labs (Lal Pathlabs, Metropolis, etc.) are covered by brand names above.
         ),
         Category.INVESTMENT to listOf(
+            "mutual funds", "mutual fund", "iccl", "indian clearing",
             // Broking & Trading Platforms
             "groww", "zerodha", "upstox", "angel one", "5paisa", "icici direct", "hdfc sky",
             "kotak securities", "motilal oswal", "sharekhan", "dhan", "fyers", "indmoney",
@@ -317,6 +325,27 @@ object CategoryClassifier {
         )
     )
 
+    /**
+     * Keyword patterns compiled once. Semantics match the original per-call compilation:
+     * word-boundary match for alphanumeric-edged keywords, delimiter match otherwise.
+     */
+    private val COMPILED_KEYWORDS: List<Pair<Category, List<Pair<String, Regex>>>> by lazy {
+        KEYWORD_CATEGORY_MAP.map { (category, keywords) ->
+            category to keywords.map { keyword ->
+                val escaped = Regex.escape(keyword)
+                val regex = if (keyword.first().isLetterOrDigit() && keyword.last().isLetterOrDigit()) {
+                    Regex("""\b$escaped\b""", RegexOption.IGNORE_CASE)
+                } else {
+                    Regex("""(?i)(?:^|\s|[^\w])$escaped(?:$|\s|[^\w])""")
+                }
+                keyword to regex
+            }
+        }
+    }
+
+    /** Ordered classification pipeline; the first rule that returns a result wins. */
+    val rules: List<CategoryRule> = CategoryRules.DEFAULT_ORDER
+
     fun classifyWithReason(
         merchantOrVpa: String?,
         messageBody: String,
@@ -326,361 +355,19 @@ object CategoryClassifier {
         currency: String = "INR",
         timestampMs: Long = System.currentTimeMillis()
     ): CategorizationResult {
-        val rawMerchant = merchantOrVpa?.trim() ?: ""
-        val merchant = rawMerchant.lowercase()
-        val body = messageBody.lowercase()
-
-        // 1. User custom rules take highest priority
-        if (merchant.isNotEmpty()) {
-            for (rule in userRules) {
-                if (merchant.contains(rule.merchantPattern.lowercase())) {
-                    return CategorizationResult(rule.category, "User Custom Rule: '${rule.merchantPattern}'")
-                }
-            }
+        val ctx = ClassificationContext.create(
+            merchantOrVpa, messageBody, transactionType, userRules, amount, currency, timestampMs
+        )
+        for (rule in rules) {
+            rule.evaluate(ctx)?.let { return it }
         }
-
-        // 1b. MCC code lookup — ground-truth category signal from the card network.
-        // Present in some credit-card SMS bodies as "MCC: 5812" or "Merchant Code: 5411".
-        // When present this is more reliable than any keyword or ML inference.
-        val mcc = BankPatterns.extractMcc(messageBody)
-        if (mcc != null) {
-            val mccCategory = BankPatterns.mccToCategory(mcc)
-            if (mccCategory != null && mccCategory != Category.OTHERS) {
-                return CategorizationResult(mccCategory, "MCC $mcc → ${mccCategory.displayName}")
-            }
-        }
-
-        // 2. Credit Card Bill Payments, BNPL repayments, Cash Withdrawals, and Inter-Account Transfers
-        // FIX: Use \bcred\b word-boundary regex instead of raw substring to prevent false hits
-        //      on "incredible", "credentials", "sacred", etc.
-        if (transactionType == TransactionType.CARD_SETTLEMENT ||
-            transactionType == TransactionType.CASH_WITHDRAWAL ||
-            transactionType == TransactionType.TRANSFER ||
-            CRED_WORD_REGEX.containsMatchIn(merchant) ||
-            CRED_WORD_REGEX.containsMatchIn(body) ||
-            BNPL_REGEX.containsMatchIn(merchant) ||
-            BNPL_REGEX.containsMatchIn(body) ||
-            body.contains("cred club") ||
-            body.contains("towards your credit card") ||
-            body.contains("payment towards your credit card") ||
-            body.contains("towards your card ending") ||
-            (body.contains("received towards your") && body.contains("card")) ||
-            (body.contains("payment of") && body.contains("received towards"))
-        ) {
-            return CategorizationResult(Category.TRANSFERS, "Credit Card Bill Settlement / Transfer")
-        }
-
-        // 3. Income / Salary detection
-        if (transactionType == TransactionType.CREDIT) {
-            if (body.contains("salary") || body.contains("payroll") || body.contains("stipend") ||
-                body.contains("bonus") || body.contains("remuneration")
-            ) {
-                return CategorizationResult(Category.SALARY_INCOME, "Income: Salary / Payroll keyword detected")
-            }
-            if (body.contains("dividend") || body.contains("interest credited")) {
-                return CategorizationResult(Category.SALARY_INCOME, "Income: Dividend / Interest credited")
-            }
-            // FIX: cashback is NOT salary/income — return OTHERS so it doesn't pollute the income bucket.
-            // A dedicated CASHBACK sub-category can be added later if needed.
-            if (body.contains("cashback")) {
-                return CategorizationResult(Category.OTHERS, "Income: Cashback credit (not categorised as salary)")
-            }
-        }
-
-        // 4. Fees and Charges — checked before keyword map so "amc" resolves here, not INVESTMENT.
-        // NOTE: "insurance premium" is intentionally NOT here — an insurance premium is an
-        //       INVESTMENT/protection outflow, not a bank fee. It's handled by the INVESTMENT
-        //       keyword map (LIC, HDFC Life, Star Health, "insurance", etc.).
-        if (body.contains("annual fee") || body.contains("late fee") || body.contains("penalty") ||
-            body.contains("forex markup") || body.contains("gst on charges") ||
-            body.contains("interest charge") || body.contains("mandate return") ||
-            body.contains("ecs return") || body.contains("annual maintenance charge") ||
-            body.contains("amc charge")
-        ) {
-            return CategorizationResult(Category.FEES_CHARGES, "Banking Fees / Surcharge detected")
-        }
-
-        // 5. Contextual Brand / Sub-service disambiguation
-
-        // Amazon disambiguation
-        if (Regex("""\bamazon\b""", RegexOption.IGNORE_CASE).containsMatchIn(merchant) ||
-            Regex("""\bamazon\b""", RegexOption.IGNORE_CASE).containsMatchIn(body)
-        ) {
-            return when {
-                body.contains("fresh") || body.contains("pantry") ||
-                merchant.contains("fresh") || merchant.contains("pantry") ->
-                    CategorizationResult(Category.GROCERIES, "Context: Amazon Fresh / Pantry")
-                body.contains("prime") || merchant.contains("prime") ||
-                body.contains("kindle") || body.contains("audible") ->
-                    CategorizationResult(Category.ENTERTAINMENT, "Context: Amazon Prime / Digital")
-                // FIX: "Amazon Pay Later" repayments are TRANSFERS, not shopping
-                body.contains("pay later") || merchant.contains("pay later") ->
-                    CategorizationResult(Category.TRANSFERS, "Context: Amazon Pay Later Repayment")
-                body.contains("bill") || body.contains("recharge") ||
-                body.contains("electricity") || body.contains("dth") || body.contains("gas") ->
-                    CategorizationResult(Category.BILLS_UTILITIES, "Context: Amazon Pay Utility Bill")
-                else ->
-                    CategorizationResult(Category.SHOPPING, "Merchant: Amazon Shopping")
-            }
-        }
-
-        // Swiggy disambiguation
-        if (Regex("""\bswiggy\b""", RegexOption.IGNORE_CASE).containsMatchIn(merchant) ||
-            Regex("""\bswiggy\b""", RegexOption.IGNORE_CASE).containsMatchIn(body)
-        ) {
-            return when {
-                body.contains("instamart") || merchant.contains("instamart") ->
-                    CategorizationResult(Category.GROCERIES, "Context: Swiggy Instamart")
-                body.contains("dineout") || merchant.contains("dineout") ->
-                    CategorizationResult(Category.FOOD, "Context: Swiggy Dineout")
-                body.contains("genie") || merchant.contains("genie") ->
-                    CategorizationResult(Category.TRANSPORT, "Context: Swiggy Genie Courier")
-                else ->
-                    CategorizationResult(Category.FOOD, "Merchant: Swiggy Food Delivery")
-            }
-        }
-
-        // Zomato disambiguation
-        if (Regex("""\bzomato\b""", RegexOption.IGNORE_CASE).containsMatchIn(merchant) ||
-            Regex("""\bzomato\b""", RegexOption.IGNORE_CASE).containsMatchIn(body)
-        ) {
-            return when {
-                body.contains("blinkit") || merchant.contains("blinkit") ||
-                body.contains("hyperpure") || merchant.contains("hyperpure") ->
-                    CategorizationResult(Category.GROCERIES, "Context: Zomato Blinkit / Hyperpure")
-                body.contains("dining") || body.contains("gold") ->
-                    CategorizationResult(Category.FOOD, "Context: Zomato Dining")
-                else ->
-                    CategorizationResult(Category.FOOD, "Merchant: Zomato Food Delivery")
-            }
-        }
-
-        // Flipkart disambiguation
-        if (Regex("""\bflipkart\b""", RegexOption.IGNORE_CASE).containsMatchIn(merchant) ||
-            Regex("""\bflipkart\b""", RegexOption.IGNORE_CASE).containsMatchIn(body)
-        ) {
-            return when {
-                body.contains("minutes") || body.contains("grocery") ||
-                body.contains("supermart") || merchant.contains("minutes") ->
-                    CategorizationResult(Category.GROCERIES, "Context: Flipkart Grocery / Minutes")
-                body.contains("travel") || body.contains("flight") || body.contains("hotel") ->
-                    CategorizationResult(Category.TRANSPORT, "Context: Flipkart Travel")
-                // FIX: Flipkart Pay Later repayments
-                body.contains("pay later") || merchant.contains("pay later") ->
-                    CategorizationResult(Category.TRANSFERS, "Context: Flipkart Pay Later Repayment")
-                else ->
-                    CategorizationResult(Category.SHOPPING, "Merchant: Flipkart Shopping")
-            }
-        }
-
-        // Tata disambiguation
-        if (Regex("""\btata\b""", RegexOption.IGNORE_CASE).containsMatchIn(merchant) ||
-            Regex("""\btata\b""", RegexOption.IGNORE_CASE).containsMatchIn(body)
-        ) {
-            return when {
-                merchant.contains("1mg") || body.contains("1mg") ->
-                    CategorizationResult(Category.HEALTHCARE, "Context: Tata 1mg Pharmacy")
-                merchant.contains("play") || merchant.contains("power") ||
-                body.contains("tata play") || body.contains("tata power") || body.contains("tata sky") ->
-                    CategorizationResult(Category.BILLS_UTILITIES, "Context: Tata Utility")
-                merchant.contains("motors") || body.contains("tata motors") || body.contains("ev charging") ->
-                    CategorizationResult(Category.TRANSPORT, "Context: Tata Motors / EV")
-                merchant.contains("capital") || merchant.contains("mutual") ||
-                body.contains("tata mutual") || body.contains("tata aia") ->
-                    CategorizationResult(Category.INVESTMENT, "Context: Tata Capital / Insurance / Mutual Fund")
-                else ->
-                    CategorizationResult(Category.SHOPPING, "Merchant: Tata Shopping / Neu")
-            }
-        }
-
-        // Jio disambiguation (guard: 'ajio' must NOT match)
-        val hasJio = !merchant.contains("ajio") && !body.contains("ajio") &&
-                (Regex("""\bjio\b""", RegexOption.IGNORE_CASE).containsMatchIn(merchant) ||
-                 Regex("""\bjio\b""", RegexOption.IGNORE_CASE).containsMatchIn(body) ||
-                 merchant.startsWith("jio") || body.contains("jiofiber") ||
-                 body.contains("jiomart") || body.contains("jiocinema"))
-
-        if (hasJio) {
-            return when {
-                merchant.contains("mart") || body.contains("jiomart") || body.contains("jio mart") ->
-                    CategorizationResult(Category.GROCERIES, "Context: JioMart")
-                merchant.contains("cinema") || merchant.contains("hotstar") ||
-                body.contains("jiocinema") || body.contains("jiohotstar") ->
-                    CategorizationResult(Category.ENTERTAINMENT, "Context: JioCinema / Media")
-                merchant.contains("bp") || body.contains("jio-bp") || body.contains("jio bp") ->
-                    CategorizationResult(Category.TRANSPORT, "Context: Jio-bp Fuel")
-                else ->
-                    CategorizationResult(Category.BILLS_UTILITIES, "Context: Jio Telecom / Fiber Recharge")
-            }
-        }
-
-        // Google disambiguation
-        if (Regex("""\bgoogle\b""", RegexOption.IGNORE_CASE).containsMatchIn(merchant) ||
-            Regex("""\bgoogle\b""", RegexOption.IGNORE_CASE).containsMatchIn(body)
-        ) {
-            return when {
-                merchant.contains("play") || body.contains("google play") || body.contains("youtube") ->
-                    CategorizationResult(Category.ENTERTAINMENT, "Context: Google Play / YouTube")
-                merchant.contains("cloud") || merchant.contains("workspace") ||
-                body.contains("google cloud") ->
-                    CategorizationResult(Category.BILLS_UTILITIES, "Context: Google Cloud / Workspace")
-                body.contains("google india digital") ->
-                    CategorizationResult(Category.BILLS_UTILITIES, "Context: Google India Digital Services")
-                else ->
-                    CategorizationResult(Category.BILLS_UTILITIES, "Context: Google Digital Services")
-            }
-        }
-
-        // Apple disambiguation
-        // FIX: Added "tv", "tv+", "apple.com" to ENTERTAINMENT branch so Apple TV+ subscriptions
-        //      no longer fall through to SHOPPING.
-        if (Regex("""\bapple\b""", RegexOption.IGNORE_CASE).containsMatchIn(merchant) ||
-            Regex("""\bapple\b""", RegexOption.IGNORE_CASE).containsMatchIn(body)
-        ) {
-            return when {
-                body.contains("services") || body.contains("music") || body.contains("icloud") ||
-                body.contains("app store") || body.contains("itunes") || body.contains("tv+") ||
-                body.contains("apple tv") || body.contains("apple.com") ||
-                merchant.contains("tv") || merchant.contains("music") ->
-                    CategorizationResult(Category.ENTERTAINMENT, "Context: Apple Digital Subscription")
-                else ->
-                    CategorizationResult(Category.SHOPPING, "Merchant: Apple Store / Hardware")
-            }
-        }
-
-        // 6. UPI VPA Decomposition & Token Matching
-        // E.g. "swiggy.rzp@icici", "user.blinkit@okaxis", "tatapower@billdesk", "hpcl.retail@icici"
-        if (merchant.contains("@")) {
-            val vpaHandle = merchant.substringBefore("@")
-                .replace(Regex("""(?i)\.(?:rzp|payu|billdesk|ccavenue|pos|online|store|ecom|merchant|upi|app|retail|corp|ind|pvtltd)"""), "")
-            val vpaTokens = vpaHandle.split(Regex("""[.\-_]""")).filter { it.length >= 3 }
-
-            for (token in vpaTokens) {
-                val tokenMatch = matchKeywords(token)
-                if (tokenMatch != null) {
-                    return CategorizationResult(tokenMatch.first, "UPI VPA handle matched: '${tokenMatch.second}' in '$rawMerchant'")
-                }
-            }
-        }
-
-        // 7. Match merchant name directly against keyword dictionary.
-        // First try the raw merchant, then try MerchantNormalizer candidates so that
-        // gateway-polluted names like "ECOM*SWIGGY_ORDER_4829173" → "SWIGGY" still hit.
-        if (merchant.isNotEmpty()) {
-            val merchantMatch = matchKeywords(merchant)
-            if (merchantMatch != null) {
-                return CategorizationResult(merchantMatch.first, "Merchant keyword matched: '${merchantMatch.second}'")
-            }
-
-            // 7b. Normalized merchant candidates (strips order IDs, gateway prefixes, numeric suffixes)
-            val normalizedCandidates = MerchantNormalizer.candidates(rawMerchant)
-            for (candidate in normalizedCandidates) {
-                if (candidate.lowercase() == merchant) continue  // already tried
-                val normMatch = matchKeywords(candidate.lowercase())
-                if (normMatch != null) {
-                    return CategorizationResult(normMatch.first, "Normalized merchant '${candidate}' keyword matched: '${normMatch.second}'")
-                }
-            }
-        }
-
-        // 8. Match message body keywords with word boundaries
-        val bodyMatch = matchKeywords(body)
-        if (bodyMatch != null) {
-            return CategorizationResult(bodyMatch.first, "Body keyword matched: '${bodyMatch.second}'")
-        }
-
-        // 9. P2P Transfer pattern detection
-        val isP2pPattern = body.contains("sent via upi to") ||
-                body.contains("transferred to") ||
-                body.contains("upi/p2a/") ||
-                body.contains("sent to vpa") ||
-                (body.contains("sent via upi") && body.contains("to ")) ||
-                (body.contains("debited") && body.contains("by transfer of") && !body.contains("at ")) ||
-                Regex("""sent\s+(?:rs\.?|inr)\s*[0-9,.]+\s+(?:from\s+.*?a/c.*?)?to\s+""", RegexOption.IGNORE_CASE).containsMatchIn(body)
-
-        if (isP2pPattern) {
-            return CategorizationResult(Category.TRANSFERS, "Peer-to-Peer Transfer: '${rawMerchant.ifBlank { "Personal Transfer" }}'")
-        }
-
-        // 9b. YES Bank Credit Card @UPI_Name human format detection
-        if (body.contains("@upi_", ignoreCase = true) || merchant.startsWith("upi_", ignoreCase = true)) {
-            val cleanM = rawMerchant.replace(Regex("""(?i)^upi_"""), "").trim()
-            if (cleanM.matches(Regex("""^[A-Za-z\s.]+$""")) && cleanM.split(Regex("""\s+""")).size in 2..3) {
-                return CategorizationResult(Category.TRANSFERS, "Peer-to-Peer Transfer: '$cleanM'")
-            }
-        }
-
-        // 10. Tier-3 Fallback: Lightweight On-Device Machine Learning (ML) Inference
-        // FIX: Raised confidence threshold from 0.40 to 0.55 for general categories.
-        //      OTHERS is never returned by ML (it's already the fallback), so this only fires
-        //      when the model is reasonably confident.
-        val mlText = if (merchant.isNotBlank()) rawMerchant else messageBody
-        val mlPrediction = com.expensemanager.app.ml.OnDeviceMerchantClassifier.predict(mlText)
-        if (mlPrediction != null && mlPrediction.category != Category.OTHERS) {
-            // Use category-aware thresholds: lower for well-defined categories, higher for ambiguous ones.
-            // These are calibrated against the on-device model's typical peak softmax probability
-            // (~0.40–0.65 for a confident 14-class prediction on short merchant strings).
-            val threshold = when (mlPrediction.category) {
-                Category.FOOD, Category.GROCERIES, Category.TRANSPORT,
-                Category.HEALTHCARE, Category.ENTERTAINMENT -> 0.42f
-                Category.SHOPPING, Category.BILLS_UTILITIES -> 0.48f
-                Category.INVESTMENT, Category.EDUCATION, Category.PERSONAL -> 0.50f
-                else -> 0.55f
-            }
-            if (mlPrediction.confidence >= threshold) {
-                return CategorizationResult(
-                    mlPrediction.category,
-                    "On-Device ML Model (${(mlPrediction.confidence * 100).toInt()}% confidence, threshold ${(threshold * 100).toInt()}%)"
-                )
-            }
-        }
-
-        // 11. Also try ML on the normalized merchant name if it differs from raw
-        if (merchant.isNotBlank()) {
-            val normalized = MerchantNormalizer.normalize(rawMerchant)
-            if (normalized != null && normalized.lowercase() != merchant) {
-                val mlNormPrediction = com.expensemanager.app.ml.OnDeviceMerchantClassifier.predict(normalized)
-                if (mlNormPrediction != null && mlNormPrediction.category != Category.OTHERS) {
-                    val threshold = when (mlNormPrediction.category) {
-                        Category.FOOD, Category.GROCERIES, Category.TRANSPORT,
-                        Category.HEALTHCARE, Category.ENTERTAINMENT -> 0.52f
-                        else -> 0.62f
-                    }
-                    if (mlNormPrediction.confidence >= threshold) {
-                        return CategorizationResult(
-                            mlNormPrediction.category,
-                            "On-Device ML (normalized '${normalized}', ${(mlNormPrediction.confidence * 100).toInt()}% confidence)"
-                        )
-                    }
-                }
-            }
-        }
-
-        // 12. Amount + time-of-day prior — last-resort tiebreaker before OTHERS.
-        // Only applied when amount > 0 and currency is INR (priors are calibrated for INR).
-        if (amount > 0.0) {
-            val prior = AmountPrior.suggest(amount, currency, transactionType, timestampMs)
-            if (prior != null && prior.category != Category.OTHERS) {
-                return CategorizationResult(prior.category, prior.reason)
-            }
-        }
-
         return CategorizationResult(Category.OTHERS, "Default Fallback")
     }
 
-    private fun matchKeywords(text: String): Pair<Category, String>? {
-        for ((category, keywords) in KEYWORD_CATEGORY_MAP) {
-            val matchedKeyword = keywords.firstOrNull { keyword ->
-                val escaped = Regex.escape(keyword)
-                if (keyword.first().isLetterOrDigit() && keyword.last().isLetterOrDigit()) {
-                    Regex("""\b$escaped\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
-                } else {
-                    Regex("""(?i)(?:^|\s|[^\w])$escaped(?:$|\s|[^\w])""").containsMatchIn(text)
-                }
-            }
-            if (matchedKeyword != null) {
-                return Pair(category, matchedKeyword)
-            }
+    internal fun matchKeywords(text: String): Pair<Category, String>? {
+        for ((category, patterns) in COMPILED_KEYWORDS) {
+            val matched = patterns.firstOrNull { (_, regex) -> regex.containsMatchIn(text) }
+            if (matched != null) return Pair(category, matched.first)
         }
         return null
     }

@@ -10,13 +10,18 @@ object IntentDetector {
         Regex("""(?i)\b(?:has\s+been\s+reversed|amount\s+reversed)\b""")
     )
 
+    private val OWN_ACCOUNT_MOVE_PATTERN =
+        Regex("""(?i)(?:excess\s+balance\s+refunded|from\s+your\s+[\w\s]{0,30}credit\s+card[\w\s]{0,20}\s+to\s+your\s+(?:bank\s+)?a/c|\bredemption\s+of\s+(?:rs|inr|₹))""")
+
     private val REFUND_PATTERNS = listOf(
         Regex("""(?i)\b(?:refund|refunded|refund\s+of|credit\s+for\s+cancelled|money\s+refunded)\b""")
     )
 
     private val CASH_WITHDRAWAL_PATTERNS = listOf(
         Regex("""(?i)\b(?:cash\s*wdl|atm\s*wdl|withdrawn\s+at\s+atm|atm\s+cash|cash\s+withdrawal|withdrawn\s+from\s+atm)\b"""),
-        Regex("""(?i)\b(?:nfs\s*atm|matm|atw\b)\b""")
+        Regex("""(?i)\b(?:nfs\s*atm|matm|atw\b)\b"""),
+        // HDFC debit-card ATM format: "Withdrawn Rs.1500 From HDFC Bank Card x2129 At +WEST MAMBALAM"
+        Regex("""(?i)\bwithdrawn\s+(?:rs\.?|inr)\s*[\d,.]+\s+from\s+.{0,40}?\bcard\b""")
     )
 
     private val CARD_SETTLEMENT_PATTERNS = listOf(
@@ -49,6 +54,12 @@ object IntentDetector {
 
     fun detectIntent(body: String, accountType: AccountType = AccountType.BANK_ACCOUNT): TransactionType {
         val lower = body.lowercase()
+
+        // 0. Money moved between the user's own card and bank account
+        //    ("Excess Balance Refunded: Rs.25712 has been credited from your HDFC Bank Credit Card ... to your Bank A/c")
+        if (OWN_ACCOUNT_MOVE_PATTERN.containsMatchIn(body)) {
+            return TransactionType.TRANSFER
+        }
 
         // 1. Reversals
         if (REVERSAL_PATTERNS.any { it.containsMatchIn(body) }) {

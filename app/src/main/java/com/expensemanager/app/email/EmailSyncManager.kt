@@ -29,6 +29,15 @@ class EmailSyncManager(
     val syncState: StateFlow<EmailSyncProgressState> = _syncState.asStateFlow()
 
     companion object {
+        /** Bodies of the built-in demo emails; used to purge copies stored by older versions. */
+        val SAMPLE_BODIES = listOf(
+            "INR 1,450.00 has been debited from your A/C ending 4589 on 17-Sep-26 at Zomato",
+            "INR 3,899.00 was spent on your ICICI Bank Credit Card ending 8021 at Croma Electronics",
+            "Paid INR 425.00 for order with Swiggy from Meghana Foods using Google Pay"
+        )
+
+        fun isSample(rawBody: String?): Boolean = rawBody != null && SAMPLE_BODIES.any { rawBody.contains(it) }
+
         const val FINANCIAL_SEARCH_QUERY_BASE =
             "from:(hdfcbank.net OR icicibank.com OR sbi.co.in OR sbicard.com OR axisbank.com OR kotak.com OR idfcfirstbank.com OR americanexpress.com OR aexp.com OR indusind.com OR rblbank.com OR yesbank.in OR cred.club OR paytm.com OR swiggy.in OR zomato.com OR amazon.in) (debited OR credited OR spent OR payment OR alert OR order OR inr OR rs)"
     }
@@ -174,23 +183,10 @@ class EmailSyncManager(
                 timestamp = sample.timestamp,
                 userRules = rules
             )
-            if (parsed != null) {
-                transactionRepository.processAndSaveSms(parsed)
-                count++
-
-                val balanceUpdate = EmailTransactionParser.extractBalanceUpdate(
-                    fromHeader = sample.from,
-                    subject = sample.subject,
-                    bodyText = sample.body,
-                    timestamp = sample.timestamp
-                )
-                if (balanceUpdate != null) {
-                    transactionRepository.processBalanceUpdate(balanceUpdate)
-                }
-            }
+            // Preview only: the samples are demo data and must never be stored as real transactions.
+            if (parsed != null) count++
         }
 
-        WidgetUpdateHelper.updateAllWidgets(context)
         count
     }
 

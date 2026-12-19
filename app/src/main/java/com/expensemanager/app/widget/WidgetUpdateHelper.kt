@@ -7,7 +7,13 @@ import android.content.Intent
 
 object WidgetUpdateHelper {
 
+    /**
+     * Called after every change to transaction data (SMS, notifications, email, manual edits).
+     * Refreshes home-screen widgets and re-checks budget alerts.
+     */
     fun updateAllWidgets(context: Context) {
+        com.expensemanager.app.notification.BudgetAlertNotifier.checkAsync(context)
+
         val providers = listOf(
             ExpenseWidgetProvider::class.java,
             CategorySpectrumWidgetProvider::class.java,
