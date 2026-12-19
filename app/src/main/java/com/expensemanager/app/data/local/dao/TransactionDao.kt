@@ -1,5 +1,6 @@
 package com.expensemanager.app.data.local.dao
 
+import androidx.paging.PagingSource
 import androidx.room.Dao
 import androidx.room.Delete
 import androidx.room.Insert
@@ -9,8 +10,55 @@ import androidx.room.Update
 import com.expensemanager.app.data.local.entity.TransactionEntity
 import kotlinx.coroutines.flow.Flow
 
+/** Shared WHERE clause for the searchable / filterable transaction list. */
+private const val LIST_FILTER = """
+    (:query = ''
+        OR merchantName LIKE '%' || :query || '%'
+        OR bankName LIKE '%' || :query || '%'
+        OR referenceId LIKE '%' || :query || '%'
+        OR note LIKE '%' || :query || '%'
+        OR category IN (:matchingCategories)
+        OR CAST(amount AS TEXT) LIKE '%' || :query || '%')
+    AND (:category IS NULL OR category = :category)
+    AND (:type IS NULL OR type = :type)
+"""
+
 @Dao
 interface TransactionDao {
+
+    data class FilterStats(
+        val count: Int,
+        val total: Double
+    )
+
+    /**
+     * Paged, filtered transaction list. [sort]: 0 newest, 1 oldest, 2 highest amount, 3 lowest.
+     * [matchingCategories] holds the category names whose display name matches [query].
+     */
+    @Query("""
+        SELECT * FROM transactions WHERE $LIST_FILTER
+        ORDER BY
+            CASE WHEN :sort = 0 THEN timestamp END DESC,
+            CASE WHEN :sort = 1 THEN timestamp END ASC,
+            CASE WHEN :sort = 2 THEN amount END DESC,
+            CASE WHEN :sort = 3 THEN amount END ASC,
+            timestamp DESC
+    """)
+    fun pagedTransactions(
+        query: String,
+        matchingCategories: List<String>,
+        category: String?,
+        type: String?,
+        sort: Int
+    ): PagingSource<Int, TransactionEntity>
+
+    @Query("SELECT COUNT(*) AS count, COALESCE(SUM(amount), 0.0) AS total FROM transactions WHERE $LIST_FILTER")
+    fun filteredStats(
+        query: String,
+        matchingCategories: List<String>,
+        category: String?,
+        type: String?
+    ): Flow<FilterStats>
 
     data class CategorySpending(
         val category: String,
@@ -74,17 +122,28 @@ interface TransactionDao {
             COALESCE(SUM(CASE WHEN type = 'CREDIT' AND isExcludedFromBudget = 0 AND status != 'FAILED' THEN amount ELSE 0 END), 0.0) AS totalIncome,
             COUNT(*) AS transactionCount
         FROM transactions
-        WHERE timestamp BETWEEN :startTime AND :endTime
+        WHERE timestamp BETWEEN :startTime AND :endTime AND currency = 'INR'
     """)
     fun getMonthlySummary(startTime: Long, endTime: Long): Flow<MonthlySummary>
 
+    /** Category totals. Split transactions contribute their split portions instead of one category. */
     @Query("""
-        SELECT 
-            category,
-            MAX(0.0, SUM(CASE WHEN type IN ('DEBIT', 'CARD_PAYMENT') THEN amount WHEN type IN ('REFUND', 'REVERSAL') THEN -amount ELSE 0.0 END)) AS totalAmount,
-            COUNT(*) AS count
-        FROM transactions
-        WHERE isExcludedFromBudget = 0 AND status != 'FAILED' AND timestamp BETWEEN :startTime AND :endTime
+        SELECT category, MAX(0.0, SUM(signedAmount)) AS totalAmount, COUNT(*) AS count FROM (
+            SELECT t.category AS category,
+                CASE WHEN t.type IN ('DEBIT', 'CARD_PAYMENT') THEN t.amount
+                     WHEN t.type IN ('REFUND', 'REVERSAL') THEN -t.amount ELSE 0.0 END AS signedAmount
+            FROM transactions t
+            WHERE t.isExcludedFromBudget = 0 AND t.status != 'FAILED' AND t.currency = 'INR'
+              AND t.timestamp BETWEEN :startTime AND :endTime
+              AND NOT EXISTS (SELECT 1 FROM transaction_splits sp WHERE sp.transactionId = t.id)
+            UNION ALL
+            SELECT sp.category AS category,
+                CASE WHEN t.type IN ('DEBIT', 'CARD_PAYMENT') THEN sp.amount
+                     WHEN t.type IN ('REFUND', 'REVERSAL') THEN -sp.amount ELSE 0.0 END AS signedAmount
+            FROM transaction_splits sp INNER JOIN transactions t ON t.id = sp.transactionId
+            WHERE t.isExcludedFromBudget = 0 AND t.status != 'FAILED' AND t.currency = 'INR'
+              AND t.timestamp BETWEEN :startTime AND :endTime
+        )
         GROUP BY category
         HAVING totalAmount > 0
         ORDER BY totalAmount DESC
@@ -109,8 +168,40 @@ interface TransactionDao {
     @Delete
     suspend fun delete(transaction: TransactionEntity)
 
+    /** The most recent transaction on an account strictly before [beforeTime]. */
+    @Query("SELECT * FROM transactions WHERE accountId = :accountId AND timestamp < :beforeTime ORDER BY timestamp DESC LIMIT 1")
+    suspend fun getLatestOnAccountBefore(accountId: String, beforeTime: Long): TransactionEntity?
+
+    @Query("DELETE FROM transactions WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>)
+
     @Query("DELETE FROM transactions WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    /**
+     * Transactions whose category came from a low-certainty source (ML guess, amount/time prior,
+     * or the default fallback) and that the user has not reviewed yet.
+     */
+    @Query("""
+        SELECT * FROM transactions
+        WHERE isUserEdited = 0
+          AND status != 'FAILED'
+          AND isExcludedFromBudget = 0
+          AND type IN ('DEBIT', 'CARD_PAYMENT', 'CREDIT')
+          AND (category = 'OTHERS'
+               OR currency != 'INR'
+               OR classificationReason LIKE 'On-Device ML%'
+               OR classificationReason LIKE 'Amount prior%'
+               OR classificationReason LIKE 'Tier 3%'
+               OR classificationReason = 'Default Fallback')
+          AND id NOT IN (SELECT transactionId FROM transaction_splits)
+        ORDER BY timestamp DESC
+        LIMIT :limit
+    """)
+    fun getNeedsReview(limit: Int = 200): Flow<List<TransactionEntity>>
+
+    @Query("UPDATE transactions SET isUserEdited = 1 WHERE id = :id")
+    suspend fun markReviewed(id: String)
 
     @Query("DELETE FROM transactions")
     suspend fun clearAll()

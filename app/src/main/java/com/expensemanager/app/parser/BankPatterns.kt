@@ -498,6 +498,18 @@ object BankPatterns {
     // This is a DIFFERENT quantity from a bank balance and must be stored separately.
     // Matches: "Avl Lmt", "Available Limit", "Avl Limit", "Credit Limit avlbl".
     // ──────────────────────────────────────────────────────────────────────────────────
+    /** Available limit ("Avl Lmt", "Available Limit") of a credit-card alert, or null. */
+    fun extractAvailableLimit(body: String): Double? {
+        for (pattern in CREDIT_LIMIT_PATTERNS) {
+            val matcher = pattern.matcher(body)
+            if (matcher.find()) {
+                val limit = matcher.group(1)?.replace(",", "")?.trim()?.toDoubleOrNull()
+                if (limit != null && limit >= 0.0) return limit
+            }
+        }
+        return null
+    }
+
     val CREDIT_LIMIT_PATTERNS = listOf(
         Pattern.compile("""(?:Avail(?:able)?\s*(?:Credit\s*)?Limit|Avl\s*Lmt|Avbl\s*Lmt|Avl\s*Limit|Available\s*Lmt)[:\s]*(?:is\s*)?(?:Rs\.?|INR|₹)?\s*([\d,]+(?:\.\d{1,2})?)""", Pattern.CASE_INSENSITIVE)
     )
@@ -686,6 +698,10 @@ object BankPatterns {
 
     // Merchant & Payee extraction patterns
     val MERCHANT_PATTERNS = listOf(
+        // Federal / HDFC UPI: "Rs 47000.00 sent via UPI on 18-04-2026 at 08:35:01 to Mr Modiyam Chan.Ref:..."
+        Pattern.compile("""sent\s+via\s+UPI\s+on\s+[\d\-/]+\s+at\s+[\d:]+\s+to\s+(.+?)\.?\s*Ref""", Pattern.CASE_INSENSITIVE),
+        // Axis multi-line card alert: "Spent INR 299\nAxis Bank Card no. XX9117\n28-10-26 15:32:30 IST\nYOUTUBE CYB\nAvl Limit"
+        Pattern.compile("""\d{2}:\d{2}:\d{2}\s+IST\s*\n\s*([^\n]+?)\s*\n\s*Avl""", Pattern.CASE_INSENSITIVE),
         Pattern.compile("""(?:from\s+VPA|to\s+VPA|VPA)\s+([A-Za-z0-9.\-_]+@[A-Za-z0-9.\-_]+)""", Pattern.CASE_INSENSITIVE),
         Pattern.compile("""(?:IST|UTC)\s+([A-Za-z0-9\s*.\-_]+?)(?:\s+Avl|\s+Limit|\s+Not\s+you|\n|\r|$)""", Pattern.CASE_INSENSITIVE),
         Pattern.compile("""@(?:UPI_)?([A-Za-z0-9\s&.\-_]+?)(?:\s+\d{2}-\d{2}-\d{4}|\s+Avl|\s+Lmt|\.|\s+SMS|$)""", Pattern.CASE_INSENSITIVE),

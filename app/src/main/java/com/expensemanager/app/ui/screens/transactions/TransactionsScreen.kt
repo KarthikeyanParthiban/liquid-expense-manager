@@ -15,8 +15,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.paging.LoadState
+import androidx.paging.compose.collectAsLazyPagingItems
+import androidx.paging.compose.itemContentType
+import androidx.paging.compose.itemKey
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.CircleShape
@@ -38,6 +41,8 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,7 +79,8 @@ fun TransactionsScreen(
     viewModel: TransactionsViewModel,
     modifier: Modifier = Modifier
 ) {
-    val transactions by viewModel.filteredTransactions.collectAsState()
+    val pagedItems = viewModel.pagedItems.collectAsLazyPagingItems()
+    val filterStats by viewModel.filterStats.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val selectedCategory by viewModel.selectedCategory.collectAsState()
     val selectedType by viewModel.selectedType.collectAsState()
@@ -82,6 +88,11 @@ fun TransactionsScreen(
     val selectedTxnForEdit by viewModel.selectedTransactionForEdit.collectAsState()
 
     var showFilterSheet by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    // A new search or filter is a new list: start from the top, not the old scroll position.
+    LaunchedEffect(searchQuery, selectedCategory, selectedType, selectedSortOption) {
+        listState.scrollToItem(0)
+    }
 
     val activeFilterCount = (if (selectedType != null) 1 else 0) +
             (if (selectedCategory != null) 1 else 0) +
@@ -89,10 +100,8 @@ fun TransactionsScreen(
             (if (searchQuery.isNotBlank()) 1 else 0)
 
     val hasActiveFilters = activeFilterCount > 0
-    val totalFilteredAmount = transactions.sumOf { it.amount }
+    val totalFilteredAmount = filterStats.total
 
-    // If sorted by amount, group by amount ranges or render directly; if sorted by time, group by date
-    val isTimeSorted = selectedSortOption == TransactionSortOption.NEWEST_FIRST || selectedSortOption == TransactionSortOption.OLDEST_FIRST
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(
@@ -252,14 +261,14 @@ fun TransactionsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (hasActiveFilters) "${transactions.size} RESULTS" else "${transactions.size} TRANSACTIONS",
+                    text = if (hasActiveFilters) "${filterStats.count} RESULTS" else "${filterStats.count} TRANSACTIONS",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
                     color = TextSecondary,
                     letterSpacing = 1.sp
                 )
 
-                if (hasActiveFilters && transactions.isNotEmpty()) {
+                if (hasActiveFilters && filterStats.count > 0) {
                     Text(
                         text = "Total: ${CurrencyFormatter.format(totalFilteredAmount)}",
                         style = MaterialTheme.typography.labelSmall,
@@ -270,7 +279,8 @@ fun TransactionsScreen(
             }
 
             // Transaction List
-            if (transactions.isEmpty()) {
+            val isInitialLoad = pagedItems.loadState.refresh is LoadState.Loading && pagedItems.itemCount == 0
+            if (filterStats.count == 0 && pagedItems.itemCount == 0 && !isInitialLoad) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -294,35 +304,33 @@ fun TransactionsScreen(
                 }
             } else {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 100.dp)
                 ) {
-                    if (isTimeSorted) {
-                        val grouped = transactions.groupBy { DateTimeUtils.formatDate(it.timestamp) }
-                        grouped.forEach { (dateStr, txns) ->
-                            item(key = "header_$dateStr") {
-                                Text(
-                                    text = dateStr,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = TextTertiary,
-                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
-                                )
+                    items(
+                        count = pagedItems.itemCount,
+                        key = pagedItems.itemKey { item ->
+                            when (item) {
+                                is TransactionListItem.Header -> "header_${item.date}"
+                                is TransactionListItem.Row -> item.transaction.id
                             }
-
-                            items(txns, key = { it.id }) { txn ->
-                                TransactionItem(
-                                    transaction = txn,
-                                    onClick = { viewModel.openTransactionDetail(txn) }
-                                )
-                            }
-                        }
-                    } else {
-                        items(transactions, key = { it.id }) { txn ->
-                            TransactionItem(
-                                transaction = txn,
-                                onClick = { viewModel.openTransactionDetail(txn) }
+                        },
+                        contentType = pagedItems.itemContentType { it::class.simpleName }
+                    ) { index ->
+                        when (val item = pagedItems[index]) {
+                            is TransactionListItem.Header -> Text(
+                                text = item.date,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = TextTertiary,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
                             )
+                            is TransactionListItem.Row -> TransactionItem(
+                                transaction = item.transaction,
+                                onClick = { viewModel.openTransactionDetail(item.transaction) }
+                            )
+                            null -> Spacer(modifier = Modifier.height(64.dp))
                         }
                     }
                 }

@@ -1,5 +1,10 @@
 package com.expensemanager.app.data.repository
 
+import androidx.paging.Pager
+import androidx.paging.PagingConfig
+import androidx.paging.PagingData
+import androidx.paging.map
+
 import com.expensemanager.app.core.model.Category
 import com.expensemanager.app.core.model.MerchantRule
 import com.expensemanager.app.core.model.ParsedSmsResult
@@ -9,11 +14,17 @@ import com.expensemanager.app.core.model.TransactionType
 import com.expensemanager.app.data.local.dao.AccountDao
 import com.expensemanager.app.data.local.dao.MerchantRuleDao
 import com.expensemanager.app.data.local.dao.TransactionDao
+import com.expensemanager.app.data.local.dao.TransactionSplitDao
+import com.expensemanager.app.data.local.entity.TransactionSplitEntity
+import com.expensemanager.app.core.model.TransactionSplit
 import com.expensemanager.app.data.local.entity.AccountEntity
 import com.expensemanager.app.data.local.entity.MerchantRuleEntity
 import com.expensemanager.app.data.local.entity.TransactionEntity
 import com.expensemanager.app.parser.BankPatterns
 import com.expensemanager.app.parser.DeduplicationEngine
+import com.expensemanager.app.parser.ReconciliationEngine
+import com.expensemanager.app.parser.HistoryReconciler
+import com.expensemanager.app.core.model.AccountType
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -23,12 +34,46 @@ import java.util.UUID
 class TransactionRepository(
     private val transactionDao: TransactionDao,
     private val accountDao: AccountDao,
-    private val merchantRuleDao: MerchantRuleDao
+    private val merchantRuleDao: MerchantRuleDao,
+    private val splitDao: TransactionSplitDao
 ) {
     private val processingMutex = Mutex()
 
     fun getAllTransactions(): Flow<List<Transaction>> =
         transactionDao.getAllTransactions().map { entities -> entities.map { it.toDomain() } }
+
+    /** Filter arguments for the paged transaction list. */
+    data class ListFilter(
+        val query: String = "",
+        val category: Category? = null,
+        val type: TransactionType? = null,
+        val sortIndex: Int = 0
+    ) {
+        val trimmedQuery: String get() = query.trim()
+        val matchingCategoryNames: List<String>
+            get() = if (trimmedQuery.isEmpty()) emptyList() else Category.entries
+                .filter { it.displayName.contains(trimmedQuery, ignoreCase = true) }
+                .map { it.name }
+    }
+
+    fun getPagedTransactions(filter: ListFilter): Flow<PagingData<Transaction>> =
+        Pager(PagingConfig(pageSize = 50, prefetchDistance = 30, enablePlaceholders = false)) {
+            transactionDao.pagedTransactions(
+                query = filter.trimmedQuery,
+                matchingCategories = filter.matchingCategoryNames,
+                category = filter.category?.name,
+                type = filter.type?.name,
+                sort = filter.sortIndex
+            )
+        }.flow.map { paging -> paging.map { it.toDomain() } }
+
+    fun getFilteredStats(filter: ListFilter): Flow<TransactionDao.FilterStats> =
+        transactionDao.filteredStats(
+            query = filter.trimmedQuery,
+            matchingCategories = filter.matchingCategoryNames,
+            category = filter.category?.name,
+            type = filter.type?.name
+        )
 
     fun getTransactionsInRange(startTime: Long, endTime: Long): Flow<List<Transaction>> =
         transactionDao.getTransactionsInRange(startTime, endTime).map { entities -> entities.map { it.toDomain() } }
@@ -118,7 +163,24 @@ class TransactionRepository(
                     classificationReason = result.classificationReason,
                     rawBody = result.rawBody
                 )
-                transactionDao.insert(TransactionEntity.fromDomain(newTransaction))
+                // Cross-message reconciliation: foreign currency → INR, card+bank duplicates,
+                // notification+SMS duplicates and own-account transfers.
+                var toStore = newTransaction
+                if (toStore.currency != "INR" && toStore.accountType == AccountType.CREDIT_CARD) {
+                    val previous = transactionDao.getLatestOnAccountBefore(toStore.accountId, toStore.timestamp)?.toDomain()
+                    ReconciliationEngine.convertForeign(toStore, previous)?.let { toStore = it }
+                }
+                val nearby = transactionDao.getTransactionsBetween(
+                    toStore.timestamp - ReconciliationEngine.WINDOW_MILLIS,
+                    toStore.timestamp + ReconciliationEngine.WINDOW_MILLIS
+                ).map { it.toDomain() }
+                val decision = ReconciliationEngine.reconcile(toStore, nearby)
+                if (decision.deletes.isNotEmpty()) {
+                    decision.deletes.forEach { splitDao.deleteForTransaction(it) }
+                    transactionDao.deleteByIds(decision.deletes)
+                }
+                decision.updates.forEach { transactionDao.update(TransactionEntity.fromDomain(it)) }
+                decision.keep?.let { transactionDao.insert(TransactionEntity.fromDomain(it)) }
 
                 // Only create/update account cards for verified financial institutions
                 if (BankPatterns.isVerifiedFinancialInstitution(result.bankName)) {
@@ -290,7 +352,68 @@ class TransactionRepository(
     }
 
     suspend fun deleteTransaction(id: String) = processingMutex.withLock {
+        splitDao.deleteForTransaction(id)
         transactionDao.deleteById(id)
+    }
+
+    // ── History re-classification ──
+
+    /**
+     * Re-runs the current parsers and reconciliation over every stored transaction, so fixes apply
+     * to history too (see [HistoryReconciler]). [isSample] identifies demo rows to remove.
+     */
+    suspend fun reconcileHistory(isSample: (Transaction) -> Boolean = { false }): HistoryReconciler.Summary = processingMutex.withLock {
+        val rules = merchantRuleDao.getAllRulesSnapshot().map { it.toDomain() }
+        val all = transactionDao.getAllTransactionsList().map { it.toDomain() }
+        val plan = HistoryReconciler.plan(all, rules, isSample)
+        transactionDao.insertAll(plan.changed.map { TransactionEntity.fromDomain(it) })
+        if (plan.deletes.isNotEmpty()) {
+            plan.deletes.forEach { splitDao.deleteForTransaction(it) }
+            plan.deletes.chunked(500).forEach { transactionDao.deleteByIds(it) }
+        }
+        android.util.Log.i("ReconcileHistory", "${plan.summary}; rewrote ${plan.changed.size}, deleted ${plan.deletes.size}")
+        plan.summary
+    }
+
+    // ── Review queue ──
+
+    /** Transactions whose category is a low-certainty guess and not yet reviewed by the user. */
+    fun getNeedsReview(limit: Int = 200): Flow<List<Transaction>> =
+        transactionDao.getNeedsReview(limit).map { list -> list.map { it.toDomain() } }
+
+    /** User confirmed the guessed category is right. */
+    suspend fun markReviewed(id: String) = processingMutex.withLock {
+        transactionDao.markReviewed(id)
+    }
+
+    // ── Split transactions ──
+
+    fun observeSplits(transactionId: String): Flow<List<TransactionSplit>> =
+        splitDao.observeForTransaction(transactionId).map { list -> list.map { it.toDomain() } }
+
+    /** All splits grouped by transaction id. */
+    fun observeAllSplits(): Flow<Map<String, List<TransactionSplit>>> =
+        splitDao.observeAll().map { list -> list.map { it.toDomain() }.groupBy { it.transactionId } }
+
+    suspend fun getSplits(transactionId: String): List<TransactionSplit> =
+        splitDao.getForTransaction(transactionId).map { it.toDomain() }
+
+    /**
+     * Saves the split portions for a transaction. Pass an empty list to remove the split.
+     * Portions must be positive and add up to the transaction amount (within one paisa).
+     */
+    suspend fun saveSplits(transaction: Transaction, portions: List<Pair<Category, Double>>) = processingMutex.withLock {
+        validateSplit(transaction.amount, portions.map { it.second })
+        val entities = portions.map { (category, amount) ->
+            TransactionSplitEntity(
+                id = UUID.randomUUID().toString(),
+                transactionId = transaction.id,
+                category = category.name,
+                amount = amount
+            )
+        }
+        splitDao.replaceForTransaction(transaction.id, entities)
+        if (entities.isNotEmpty()) transactionDao.markReviewed(transaction.id)
     }
 
     fun getAllRules(): Flow<List<MerchantRule>> =
@@ -332,7 +455,14 @@ class TransactionRepository(
             val body = entity.rawBody ?: continue
 
             // 1. Purge non-financial noise, promotional cashback ads, telecom validity confirmations, and rogue chat app notification leaks
-            if (entity.sender == "WhatsApp Pay" || entity.sender.contains("WhatsApp", ignoreCase = true) || !com.expensemanager.app.parser.SmsClassifier.isFinancialSms(body)) {
+            // Manual edits are never purged. Notification and email text has no SMS-style keywords,
+            // so only the shared junk filter applies to those channels.
+            val isChatLeak = entity.sender == "WhatsApp Pay" || entity.sender.contains("WhatsApp", ignoreCase = true)
+            val isNoise = when (com.expensemanager.app.parser.TransactionReparser.channelOf(entity.sender)) {
+                com.expensemanager.app.parser.TransactionReparser.Channel.SMS -> !com.expensemanager.app.parser.SmsClassifier.isFinancialSms(body)
+                else -> com.expensemanager.app.parser.SmsClassifier.isKnownNonTransaction(body)
+            }
+            if (isChatLeak || (isNoise && !entity.isUserEdited)) {
                 android.util.Log.d("HealDB", "Purging non-financial noise / chat leak: id=${entity.id} sender='${entity.sender}' body='${body.take(50)}'")
                 transactionDao.deleteById(entity.id)
                 fixedCount++
@@ -429,9 +559,29 @@ class TransactionRepository(
     }
 
     suspend fun clearAll() = processingMutex.withLock {
+        splitDao.clearAll()
         transactionDao.clearAll()
         accountDao.clearAll()
         merchantRuleDao.clearAll()
     }
+
+    companion object {
+        /** Throws if [portions] are not a valid split of [total]. */
+        fun validateSplit(total: Double, portions: List<Double>) {
+            if (portions.isEmpty()) return
+            require(portions.size >= 2) { "A split needs at least two portions" }
+            require(portions.all { it > 0.0 }) { "Every portion must be greater than zero" }
+            require(kotlin.math.abs(portions.sum() - total) < 0.01) {
+                "Portions add up to ${portions.sum()} but the transaction is $total"
+            }
+        }
+    }
 }
 
+internal fun TransactionSplitEntity.toDomain() = TransactionSplit(
+    id = id,
+    transactionId = transactionId,
+    category = Category.fromString(category),
+    amount = amount,
+    note = note
+)

@@ -70,6 +70,10 @@ object NotificationParser {
         return SUPPORTED_PACKAGES.contains(packageName)
     }
 
+    /** Reverse of [getAppNameForPackage]; used to re-parse stored notification transactions. */
+    fun packageForAppName(appName: String): String? =
+        PACKAGE_APP_NAME_MAP.entries.firstOrNull { it.value == appName }?.key
+
     fun getAppNameForPackage(packageName: String): String {
         return PACKAGE_APP_NAME_MAP[packageName] ?: "Payment Notification"
     }
@@ -101,6 +105,10 @@ object NotificationParser {
             lower.contains("link par click") || lower.contains("click here") || lower.contains("loan")) {
             return null
         }
+
+        // 1b. Shared SMS junk filter: promotions ("bill is ready", "earn ₹11 cashback"), failed attempts,
+        //     EMI conversions and merchant receipts are not transactions in a notification either.
+        if (SmsClassifier.isKnownNonTransaction(fullContent)) return null
 
         // 2. Extract Amount & Currency
         val currencyAmountPair = BankPatterns.extractCurrencyAndAmount(fullContent) ?: return null
@@ -255,7 +263,8 @@ object NotificationParser {
             return TransactionType.CASH_WITHDRAWAL
         }
 
-        if (lower.contains("received") || lower.contains("credited") || lower.contains("cashback received") || lower.contains("money received")) {
+        if (lower.contains("received") || lower.contains("credited") || lower.contains("cashback received") ||
+            lower.contains("money received") || lower.contains("has paid you") || lower.contains("paid you")) {
             return TransactionType.CREDIT
         }
 

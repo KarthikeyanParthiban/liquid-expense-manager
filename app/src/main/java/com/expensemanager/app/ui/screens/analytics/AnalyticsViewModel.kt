@@ -1,5 +1,7 @@
 package com.expensemanager.app.ui.screens.analytics
 
+import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.expensemanager.app.core.model.AccountType
@@ -21,7 +23,8 @@ import kotlinx.coroutines.flow.stateIn
 import java.util.Calendar
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-class AnalyticsViewModel(
+@HiltViewModel
+class AnalyticsViewModel @Inject constructor(
     private val transactionRepository: TransactionRepository
 ) : ViewModel() {
 

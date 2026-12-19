@@ -1,9 +1,11 @@
 package com.expensemanager.app.ui.screens.settings
 
+import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.expensemanager.app.ExpenseApplication
+import dagger.hilt.android.qualifiers.ApplicationContext
 import com.expensemanager.app.core.model.MerchantRule
 import com.expensemanager.app.core.model.Transaction
 import com.expensemanager.app.core.update.AppUpdateManager
@@ -19,14 +21,60 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
+import android.net.Uri
+import com.expensemanager.app.data.backup.BackupException
+import com.expensemanager.app.data.backup.BackupManager
 import java.io.FileWriter
 
-class SettingsViewModel(
+@HiltViewModel
+class SettingsViewModel @Inject constructor(
     private val transactionRepository: TransactionRepository,
     private val smsRepository: SmsRepository,
-    val gmailAuthManager: com.expensemanager.app.email.GmailAuthManager = ExpenseApplication.instance.gmailAuthManager,
-    val emailSyncManager: com.expensemanager.app.email.EmailSyncManager = ExpenseApplication.instance.emailSyncManager
+    val gmailAuthManager: com.expensemanager.app.email.GmailAuthManager,
+    val emailSyncManager: com.expensemanager.app.email.EmailSyncManager,
+    private val backupManager: BackupManager,
+    @ApplicationContext private val appContextDefault: Context
 ) : ViewModel() {
+
+    // ── Encrypted backup & restore ──
+
+    private val _backupInProgress = MutableStateFlow(false)
+    val backupInProgress: StateFlow<Boolean> = _backupInProgress.asStateFlow()
+
+    fun exportBackup(target: Uri, passphrase: CharArray) {
+        if (_backupInProgress.value) return
+        viewModelScope.launch {
+            _backupInProgress.value = true
+            try {
+                val summary = backupManager.export(target, passphrase)
+                _statusMessage.value = "Backup saved: ${summary.transactions} transactions, ${summary.budgets} budgets"
+            } catch (e: Exception) {
+                _statusMessage.value = "Backup failed: ${e.message}"
+            } finally {
+                passphrase.fill(' ')
+                _backupInProgress.value = false
+            }
+        }
+    }
+
+    fun restoreBackup(source: Uri, passphrase: CharArray) {
+        if (_backupInProgress.value) return
+        viewModelScope.launch {
+            _backupInProgress.value = true
+            try {
+                val summary = backupManager.restore(source, passphrase)
+                com.expensemanager.app.widget.WidgetUpdateHelper.updateAllWidgets(appContextDefault)
+                _statusMessage.value = "Restored ${summary.transactions} transactions and ${summary.accounts} accounts"
+            } catch (e: BackupException) {
+                _statusMessage.value = e.message
+            } catch (e: Exception) {
+                _statusMessage.value = "Restore failed: ${e.message}"
+            } finally {
+                passphrase.fill(' ')
+                _backupInProgress.value = false
+            }
+        }
+    }
 
     val gmailAuthState = gmailAuthManager.authState
     val emailSyncState = emailSyncManager.syncState
@@ -139,7 +187,7 @@ class SettingsViewModel(
     }
 
     fun syncAllSms(context: Context? = null) {
-        val appContext = context ?: ExpenseApplication.instance
+        val appContext = context ?: appContextDefault
         com.expensemanager.app.service.SmsSyncService.startSync(appContext, forceFull = true)
     }
 
@@ -153,7 +201,8 @@ class SettingsViewModel(
         viewModelScope.launch {
             try {
                 val transactions = transactionRepository.getAllTransactions().first()
-                val exportFile = File(context.cacheDir, "ExpenseManager_Export_${System.currentTimeMillis()}.csv")
+                val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+                val exportFile = File(exportDir, "ExpenseManager_Export_${System.currentTimeMillis()}.csv")
                 FileWriter(exportFile).use { writer ->
                     writer.append("ID,Date,Time,Type,Category,Merchant,Amount,Currency,Bank,Account,ReferenceID,BalanceAfter,Note\n")
                     for (txn in transactions) {
@@ -219,7 +268,7 @@ class SettingsViewModel(
             try {
                 _statusMessage.value = "Parsing sample bank emails..."
                 val count = emailSyncManager.simulateSampleEmailSync()
-                _statusMessage.value = "Sample Email Sync: $count transaction(s) parsed & saved!"
+                _statusMessage.value = "Sample check: $count of 3 demo emails parsed correctly (not saved)"
             } catch (e: Exception) {
                 _statusMessage.value = "Simulation failed: ${e.localizedMessage}"
             }

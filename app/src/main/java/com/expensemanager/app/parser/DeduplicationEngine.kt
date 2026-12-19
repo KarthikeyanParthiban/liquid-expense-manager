@@ -24,6 +24,20 @@ object DeduplicationEngine {
         candidate: ParsedSmsResult,
         existingTransactions: List<Transaction>
     ): DeduplicationResult {
+        // 0. Exact Raw Body Matching. Runs first: a re-synced refund shares its reference with the
+        //    original purchase, and the reference rule below would otherwise store it again.
+        if (!candidate.rawBody.isNullOrBlank()) {
+            val bodyMatch = existingTransactions.firstOrNull { existing ->
+                existing.rawBody != null && existing.rawBody == candidate.rawBody
+            }
+            if (bodyMatch != null) {
+                return DeduplicationResult.ExactDuplicate(
+                    existingTransactionId = bodyMatch.id,
+                    reason = "Exact SMS raw body checksum matched"
+                )
+            }
+        }
+
         // 1. Exact Reference / UTR ID Matching
         if (!candidate.referenceId.isNullOrBlank()) {
             val exactRefMatch = existingTransactions.firstOrNull { existing ->
@@ -45,19 +59,6 @@ object DeduplicationEngine {
                 return DeduplicationResult.ExactDuplicate(
                     existingTransactionId = exactRefMatch.id,
                     reason = "Exact reference / UTR ID matched: '${candidate.referenceId}'"
-                )
-            }
-        }
-
-        // 2. Exact Raw Body Matching
-        if (!candidate.rawBody.isNullOrBlank()) {
-            val bodyMatch = existingTransactions.firstOrNull { existing ->
-                existing.rawBody != null && existing.rawBody == candidate.rawBody
-            }
-            if (bodyMatch != null) {
-                return DeduplicationResult.ExactDuplicate(
-                    existingTransactionId = bodyMatch.id,
-                    reason = "Exact SMS raw body checksum matched"
                 )
             }
         }

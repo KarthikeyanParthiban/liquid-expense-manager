@@ -88,6 +88,8 @@ object SmsParser {
                         Regex("""(?i)\b(?:paid|payment|successfully\s+paid|has\s+been\s+paid)\b""").containsMatchIn(body))
 
         val isExcluded = category == Category.TRANSFERS ||
+                // Redemption proceeds are the user's own investment coming back, not income
+                (type == TransactionType.CREDIT && category == Category.INVESTMENT) ||
                 type == TransactionType.CARD_SETTLEMENT ||
                 type == TransactionType.CASH_WITHDRAWAL ||
                 type == TransactionType.TRANSFER ||
@@ -266,17 +268,7 @@ object SmsParser {
     }
 
     /** Extracts a credit-card available spending limit (headroom), or null. */
-    private fun extractCreditLimit(body: String): Double? {
-        for (pattern in BankPatterns.CREDIT_LIMIT_PATTERNS) {
-            val matcher = pattern.matcher(body)
-            if (matcher.find()) {
-                val matchStr = matcher.group(1)?.replace(",", "")?.trim()
-                val limit = matchStr?.toDoubleOrNull()
-                if (limit != null && limit >= 0.0) return limit
-            }
-        }
-        return null
-    }
+    private fun extractCreditLimit(body: String): Double? = BankPatterns.extractAvailableLimit(body)
 
     /** Extracts a credit-card outstanding / total-due amount (debt), or null. */
     private fun extractOutstanding(body: String): Double? {
@@ -332,7 +324,7 @@ object SmsParser {
     private fun cleanMerchantName(raw: String): String {
         var clean = raw
             .replace(Regex("""(?i)^(?:vpa|info:|towards|to|at|PHP\*|PG\*|POS\*|ECOM\*|BIL\*|IN\*|@UPI_)\s*"""), "")
-            .replace(Regex("""(?i)\s+(?:on|dated|ref|bal|avl|lmt|txn|using|via|through|from|is).*$"""), "")
+            .replace(Regex("""(?i)\s+(?:on|dated|ref|bal|avl|lmt|txn|using|via|through|from|is|umrn|chq)\b.*$""", RegexOption.DOT_MATCHES_ALL), "")
             .replace(Regex("""[^\w\s&.\-@]"""), " ")
             .trim()
 
@@ -344,6 +336,8 @@ object SmsParser {
         val words = clean.split(Regex("""\s+""")).filter { it.lowercase(Locale.ROOT) !in noiseWords }
         clean = words.joinToString(" ")
 
+        // Possessive fragments ("your A/c") are not payees
+        if (clean.lowercase(Locale.ROOT).startsWith("your ")) return ""
         return clean.take(40)
     }
 }

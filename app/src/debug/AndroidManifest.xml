@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!--
+            Debug-only diagnostic export. Guarded by the DUMP permission, which the adb shell
+            holds but ordinary apps cannot obtain, so only `adb shell am broadcast` can trigger it.
+        -->
+        <receiver
+            android:name=".debug.DebugExportReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="com.expensemanager.app.DEBUG_EXPORT" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

@@ -1,5 +1,13 @@
 package com.expensemanager.app.ui.screens.dashboard
 
+import androidx.hilt.navigation.compose.hiltViewModel
+import com.expensemanager.app.ui.screens.insights.BudgetsSheet
+import com.expensemanager.app.ui.screens.insights.InsightTool
+import com.expensemanager.app.ui.screens.insights.InsightToolsRow
+import com.expensemanager.app.ui.screens.insights.MonthlyReportSheet
+import com.expensemanager.app.ui.screens.insights.RecurringSheet
+import com.expensemanager.app.ui.screens.insights.ReviewQueueSheet
+import com.expensemanager.app.ui.screens.insights.ReviewViewModel
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -85,6 +93,9 @@ fun DashboardScreen(
     val totalBankBalance by viewModel.totalBankBalance.collectAsState()
     val recentTransactions by viewModel.recentTransactions.collectAsState()
     val categorySpending by viewModel.categorySpending.collectAsState()
+    val reviewViewModel: ReviewViewModel = hiltViewModel()
+    val reviewQueue by reviewViewModel.queue.collectAsState()
+    var openInsightTool by remember { mutableStateOf<InsightTool?>(null) }
     val cashFlowPeriods by viewModel.cashFlowPeriods.collectAsState()
     val isSyncing by viewModel.isSyncing.collectAsState()
     val syncMessage by viewModel.syncMessage.collectAsState()
@@ -250,6 +261,15 @@ fun DashboardScreen(
                     totalIncome = summary.totalIncome,
                     hideBalance = isBalanceHidden,
                     onToggleHideBalance = { isBalanceHidden = !isBalanceHidden }
+                )
+            }
+
+            // Insight tools: review queue, budgets, recurring payments, monthly report
+            item {
+                InsightToolsRow(
+                    reviewCount = reviewQueue.size,
+                    onOpen = { openInsightTool = it },
+                    modifier = Modifier.padding(vertical = 4.dp)
                 )
             }
 
@@ -502,6 +522,15 @@ fun DashboardScreen(
                     )
                 }
             }
+        }
+
+        // Insight tool sheets
+        when (openInsightTool) {
+            InsightTool.REVIEW -> ReviewQueueSheet(onDismiss = { openInsightTool = null }, viewModel = reviewViewModel)
+            InsightTool.BUDGETS -> BudgetsSheet(onDismiss = { openInsightTool = null })
+            InsightTool.RECURRING -> RecurringSheet(onDismiss = { openInsightTool = null })
+            InsightTool.REPORT -> MonthlyReportSheet(onDismiss = { openInsightTool = null })
+            null -> Unit
         }
 
         // Gamification & Wealth Quests Sheet

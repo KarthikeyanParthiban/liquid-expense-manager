@@ -162,8 +162,12 @@ fun AppNavigation(
 
             // Shared Global Transaction Detail Bottom Sheet
             selectedTxnForEdit?.let { txn ->
+                val splitsFlow = androidx.compose.runtime.remember(txn.id) { transactionsViewModel.observeSplits(txn.id) }
+                val splits by splitsFlow.collectAsState(initial = emptyList())
                 TransactionDetailDialog(
                     transaction = txn,
+                    splits = splits,
+                    onSaveSplits = { portions -> transactionsViewModel.saveSplits(txn, portions) },
                     onDismiss = { transactionsViewModel.closeTransactionDetail() },
                     onSave = { updatedTxn, applyRule ->
                         transactionsViewModel.updateTransaction(updatedTxn, applyRule)

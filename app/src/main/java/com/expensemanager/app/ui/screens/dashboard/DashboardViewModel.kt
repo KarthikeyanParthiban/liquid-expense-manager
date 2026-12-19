@@ -1,9 +1,11 @@
 package com.expensemanager.app.ui.screens.dashboard
 
+import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.expensemanager.app.ExpenseApplication
+import dagger.hilt.android.qualifiers.ApplicationContext
 import com.expensemanager.app.core.gamification.FinancialQuest
 import com.expensemanager.app.core.gamification.GamificationEngine
 import com.expensemanager.app.core.gamification.LiquidScore
@@ -30,10 +32,12 @@ import kotlinx.coroutines.launch
 import java.util.Calendar
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class DashboardViewModel(
+@HiltViewModel
+class DashboardViewModel @Inject constructor(
     private val transactionRepository: TransactionRepository,
     private val accountRepository: AccountRepository,
-    private val smsRepository: SmsRepository
+    private val smsRepository: SmsRepository,
+    @ApplicationContext private val appContextDefault: Context
 ) : ViewModel() {
 
     private val _selectedMonthTimestamp = MutableStateFlow(System.currentTimeMillis())
@@ -202,7 +206,7 @@ class DashboardViewModel(
     }
 
     fun syncSms(context: Context? = null) {
-        val appContext = context ?: ExpenseApplication.instance
+        val appContext = context ?: appContextDefault
         com.expensemanager.app.service.SmsSyncService.startSync(appContext, forceFull = false)
     }
 

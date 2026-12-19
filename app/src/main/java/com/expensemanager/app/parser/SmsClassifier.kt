@@ -12,11 +12,36 @@ object SmsClassifier {
 
     // Future refund, payroll, and RBI e-mandate pre-debit notifications (actual debits are received separately)
     private val REJECT_FUTURE_INTIMATION_PATTERNS = listOf(
-        Regex("""(?i)\b(?:will\s+be\s+auto-?debited|will\s+be\s+debited|will\s+be\s+deducted|will\s+be\s+credited|will\s+be\s+refunded|will\s+get\s+refunded)\b"""),
+        Regex("""(?i)\b(?:will\s+be\s+auto[\s-]?debited|will\s+be\s+debited|will\s+be\s+deducted|will\s+be\s+credited|will\s+be\s+refunded|will\s+get\s+refunded)\b"""),
         Regex("""(?i)\b(?:please\s+ensure\s+sufficient\s+(?:limit|balance)|to\s+deactivate\s+the\s+autopay|sihub\.in|managesi)\b"""),
         Regex("""(?i)\b(?:should\s+reflect\s+in\s+\d+[-–]\d+\s+business\s+days|has\s+been\s+initiated.*reflect\s+in\s+your\s+account)\b"""),
-        Regex("""(?i)\b(?:remuneration\s+of\s+rs.*will\s+be\s+credited|sent\s+to\s+bank\s+for\s+irctc\s+txn|has\s+been\s+sent\s+to\s+bank)\b""")
+        Regex("""(?i)\b(?:remuneration\s+of\s+rs.*will\s+be\s+credited|sent\s+to\s+bank\s+for\s+irctc\s+txn|has\s+been\s+sent\s+to\s+bank)\b"""),
+        // Announcements about future charges ("SMS alerts will be charged at INR 0.15")
+        Regex("""(?i)\bwill\s+be\s+charged\b""")
     )
+
+    // Payment-app and bank promotions that quote a rupee amount but move no money
+    // ("Your Credit Card bill is ready, pay Rs 44,702", "Get assured ₹11 cashback").
+    private val REJECT_APP_PROMO_PATTERNS = listOf(
+        Regex("""(?i)\b(?:bill\s+is\s+ready|pay\s+your\s+bill\s+of|get\s+assured|assured\s+cash\s*back|cash\s*back\s+is\s+waiting|earn\s+(?:flat\s+)?(?:₹|rs\.?|inr)?\s*[\d,]+\s*cash\s*back|complete\s+now\s+to\s+earn)\b"""),
+        Regex("""(?i)(?:light\s+up\s+your\s+savings|got\s+rewarding|clear\s+credit\s+card\s+dues|reason\s+to\s+celebrate|flat\s+(?:inr|rs\.?|₹)\s*[\d,]+\s+cash\s*back)""")
+    )
+
+    // Converting an existing card purchase into EMIs creates no new spend.
+    private val REJECT_EMI_CONVERSION_PATTERNS = listOf(
+        Regex("""(?i)\b(?:post\s+purchase\s+emi|emi\s+request\s+has\s+been\s+processed|converted\s+(?:in)?to\s+emi|emi\s+conversion)\b""")
+    )
+
+    // A merchant/lender acknowledging a payment the bank already reported
+    // ("we have received a payment of Rs.405 against your rental", "we have received your EMI").
+    // Card-issuer acknowledgements ("received towards your credit card") are kept.
+    private val MERCHANT_RECEIPT_PATTERN =
+        Regex("""(?i)\bwe\s+have\s+received\s+(?:a\s+|your\s+)?(?:payment|emi)\b""")
+    private val ACCOUNT_REFERENCE_PATTERN = Regex("""(?i)\b(?:card|a/c|acct|account)\b""")
+
+    // A failed attempt whose refund is only conditional ("in case any amount has been deducted ... will be refunded")
+    private val FAILED_WITH_CONDITIONAL_REFUND_PATTERN =
+        Regex("""(?i)(?:payment\s+attempt.*?(?:unsuccessful|failed)|in\s+case\s+any\s+amount\s+has\s+been\s+deducted)""", RegexOption.DOT_MATCHES_ALL)
 
     // Bill Due & Statement generation reminders are NOT executed transactions
     private val REJECT_BILL_DUE_REMINDER_PATTERNS = listOf(
@@ -94,6 +119,31 @@ object SmsClassifier {
     )
 
     fun isFinancialSms(body: String): Boolean {
+        if (isKnownNonTransaction(body)) return false
+        val lower = body.lowercase()
+        val isRefundOrReversal = lower.contains("refund") || lower.contains("reversal") || lower.contains("reversed")
+
+        // Must contain monetary indicator (INR, Rs, ₹, USD, etc.) and debit/credit keyword
+        val hasCurrencyOrAmount = lower.contains("rs") || lower.contains("inr") ||
+                body.contains("₹") || body.contains("$") || lower.contains("usd")
+
+        // Neutralize "credit card", "credit limit", etc. before testing credit keywords
+        val cleanBodyForCredit = body.replace(Regex("""(?i)\bcredit\s+(?:card|limit|score|line|facility|bureau|rating)\b"""), "card_token")
+
+        val isDebit = DEBIT_PATTERNS.any { it.containsMatchIn(body) }
+        val isCredit = CREDIT_PATTERNS.any { it.containsMatchIn(cleanBodyForCredit) } || isRefundOrReversal
+
+        return hasCurrencyOrAmount && (isDebit || isCredit)
+    }
+
+    /**
+     * True for messages that mention money but are not a completed transaction: OTPs, reminders,
+     * statements, promotions, offers, requests, failed attempts, EMI conversions, merchant receipts.
+     * Shared by the SMS, notification and email parsers.
+     */
+    fun isKnownNonTransaction(body: String): Boolean = !passesRejectFilters(body)
+
+    private fun passesRejectFilters(body: String): Boolean {
         val lower = body.lowercase()
 
         // 1. Filter out future refund / payroll / auto-debit pre-notifications
@@ -113,6 +163,15 @@ object SmsClassifier {
 
         // 4. Filter out Marketing Ads, Discounts, Workshops, Token payments, Clickbaits
         if (REJECT_MARKETING_ADS_PROMO_PATTERNS.any { it.containsMatchIn(body) }) {
+            return false
+        }
+
+        // 4b. Payment-app promotions, EMI conversions, merchant payment acknowledgements, failed attempts
+        if (REJECT_APP_PROMO_PATTERNS.any { it.containsMatchIn(body) } ||
+            REJECT_EMI_CONVERSION_PATTERNS.any { it.containsMatchIn(body) } ||
+            FAILED_WITH_CONDITIONAL_REFUND_PATTERN.containsMatchIn(body) ||
+            (MERCHANT_RECEIPT_PATTERN.containsMatchIn(body) && !ACCOUNT_REFERENCE_PATTERN.containsMatchIn(body))
+        ) {
             return false
         }
 
@@ -171,17 +230,7 @@ object SmsClassifier {
             return false
         }
 
-        // 13. Must contain monetary indicator (INR, Rs, ₹, USD, etc.) and debit/credit keyword
-        val hasCurrencyOrAmount = lower.contains("rs") || lower.contains("inr") ||
-                body.contains("₹") || body.contains("$") || lower.contains("usd")
-
-        // Neutralize "credit card", "credit limit", etc. before testing credit keywords
-        val cleanBodyForCredit = body.replace(Regex("""(?i)\bcredit\s+(?:card|limit|score|line|facility|bureau|rating)\b"""), "card_token")
-
-        val isDebit = DEBIT_PATTERNS.any { it.containsMatchIn(body) }
-        val isCredit = CREDIT_PATTERNS.any { it.containsMatchIn(cleanBodyForCredit) } || isRefundOrReversal
-
-        return hasCurrencyOrAmount && (isDebit || isCredit)
+        return true
     }
 
     fun classifyTransactionType(body: String): TransactionType? {
